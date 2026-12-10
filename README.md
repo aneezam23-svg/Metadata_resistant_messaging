@@ -1,6 +1,25 @@
 # Metadata-Resistant Messaging Prototype
 
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/aneezam23-svg/Metadata_resistant_messaging)
+
 A metadata-resistant one-to-one text messaging prototype built in Python. Beyond end-to-end encryption (RSA-3072 + AES-256-GCM + RSA-PSS), it minimizes observable communication metadata using fixed **4 KiB (`4096 B`) frames**, **random `5–30s` outbound pool delays**, **random pool message selection**, **dummy cover traffic**, **delayed ACKs**, **fail-closed Tor SOCKS5 routing**, and a **3-hop Katzenpost mixnet adapter**.
+
+---
+
+## Run Directly in GitHub (Zero Local Setup)
+
+### Option 1: One-Click Cloud Terminal (GitHub Codespaces)
+1. Click the **"Open in GitHub Codespaces"** badge above (or click **`<> Code` → `Codespaces` → `Create codespace on main`**).
+2. Dependencies install automatically from `requirements.txt`.
+3. Run any command in the cloud terminal:
+   - `python run_demo.py`
+   - `python -m evaluation.attack_demo`
+   - `python -m unittest tests/test_acceptance.py -v`
+   - `python -m evaluation.run_experiments`
+
+### Option 2: Automated Cloud Run (GitHub Actions)
+1. Click the **Actions** tab at the top of this repository.
+2. Open **Run Metadata-Resistant Messaging Demo & Tests** to view all live outputs, or click **Run workflow** to execute everything fresh on GitHub's servers.
 
 ---
 
