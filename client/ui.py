@@ -16,7 +16,7 @@ import secrets
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, simpledialog, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Dict, Optional
 
 from client.identity import (
@@ -50,8 +50,8 @@ class MessengerApp:
         allow_local_demo: bool = False,
         send_interval_sec: float = 5.0,
         poll_interval_sec: float = 5.0,
-        eligibility_min_sec: float = 5.0,
-        eligibility_max_sec: float = 30.0,
+        eligibility_min_sec: float = 0.0,
+        eligibility_max_sec: float = 10.0,
         auto_passphrase: Optional[str] = None,
     ):
         self.root = root
@@ -76,6 +76,8 @@ class MessengerApp:
         self.contacts_cache: Dict[str, ContactInfo] = {}
 
         self.ui_queue: queue.Queue = queue.Queue()
+        self.jobs: queue.Queue = queue.Queue()
+        threading.Thread(target=self._worker, daemon=True).start()
 
         self.root.title("Metadata-Resistant Messenger")
         self.root.geometry("920x620")
@@ -100,15 +102,15 @@ class MessengerApp:
         self.lbl_status = ttk.Label(top, text="● Disconnected", foreground="red")
         self.lbl_status.pack(side=tk.RIGHT, padx=(10, 0))
 
-        ttk.Label(top, text="Transport:").pack(side=tk.RIGHT, padx=(10, 4))
         self.cmb_transport = ttk.Combobox(
             top,
             textvariable=self.transport_mode,
-            values=["Tor", "Katzenpost"],
+            values=["Tor", "Katzenpost"],  # Katzenpost is a local simulation
             state="readonly",
             width=12,
         )
         self.cmb_transport.pack(side=tk.RIGHT)
+        ttk.Label(top, text="Transport:").pack(side=tk.RIGHT, padx=(10, 4))
         self.cmb_transport.bind("<<ComboboxSelected>>", lambda _e: self._switch_transport())
 
         ttk.Button(top, text="Export Invite", command=self._export_invite).pack(
@@ -172,6 +174,15 @@ class MessengerApp:
         )
         self.txt_log.pack(fill=tk.BOTH, expand=True)
 
+    def _worker(self) -> None:
+        """Runs key and network operations off the interface thread."""
+        while True:
+            job = self.jobs.get()
+            try:
+                job()
+            except Exception as exc:
+                self.ui_queue.put(("CALL", {"fn": lambda e=exc: messagebox.showerror("Error", str(e))}))
+
     def _enqueue_event(self, event_type: str, data: dict) -> None:
         self.ui_queue.put((event_type, data))
 
@@ -186,10 +197,16 @@ class MessengerApp:
         try:
             while True:
                 ev_type, data = self.ui_queue.get_nowait()
-                if ev_type == "FRAME_SENT":
+                if ev_type == "CALL":
+                    data["fn"]()
+                elif ev_type == "FRAME_SENT":
                     self._append_log(
                         f"TX {data['kind']} 4096B via {data['transport']}"
                     )
+                    if data["kind"] == "TEXT":
+                        self._refresh_chat()  # show Queued -> Submitted
+                elif ev_type in ("MESSAGE_EXPIRED", "MESSAGE_FAILED"):
+                    self._refresh_chat()
                 elif ev_type == "POLL_RESULT":
                     if data["status"] == "ENVELOPE":
                         self._append_log(f"RX ENVELOPE 4096B via {data['transport']}")
@@ -241,11 +258,17 @@ class MessengerApp:
         )
 
     def _switch_transport(self) -> None:
-        if self.scheduler:
-            t = self._make_transport()
-            t.connect()
-            self.scheduler.set_transport(t)
-            self._append_log(f"Switched transport to {t.name}")
+        if not self.scheduler:
+            return
+        transport = self._make_transport()
+        mode = self.transport_mode.get()
+
+        def job():
+            transport.connect()
+            self.scheduler.set_transport(transport)
+            self.storage.save_setting("transport", mode)
+
+        self.jobs.put(job)
 
     def _prompt_identity_setup_or_unlock(self) -> None:
         if self.storage.has_identity():
@@ -262,27 +285,24 @@ class MessengerApp:
             if not name or not pw:
                 self.root.destroy()
                 return
-            t = self._make_transport()
-            if not t.connect():
-                messagebox.showerror("Transport Error", "Cannot connect to transport to create mailbox.")
-                return
-            mb_id, read_cap, write_cap = t.create_mailbox(self.default_mailbox_address)
-            ident = create_identity_keys(
-                display_name=name,
-                mailbox_address=self.default_mailbox_address,
-                mailbox_id=mb_id,
-                read_capability=read_cap,
-                write_capability=write_cap,
-            )
-            self.storage.create_and_store_identity(pw, ident)
-            self._start_session(ident)
+            transport = self._make_transport()
+
+            def create():
+                if not transport.connect():
+                    raise RuntimeError("Cannot connect to transport to create mailbox.")
+                caps = transport.create_mailbox(self.default_mailbox_address)
+                ident = create_identity_keys(name, self.default_mailbox_address, *caps)
+                self.storage.create_and_store_identity(pw, ident)
+                self.ui_queue.put(("CALL", {"fn": lambda: self._start_session(ident)}))
+
+            self.jobs.put(create)
 
     def _unlock_with_passphrase(self, pw: str) -> None:
-        try:
+        def unlock():
             ident = self.storage.unlock_identity(pw)
-            self._start_session(ident)
-        except Exception as exc:
-            messagebox.showerror("Unlock Failed", f"Could not unlock identity: {exc}")
+            self.ui_queue.put(("CALL", {"fn": lambda: self._start_session(ident)}))
+
+        self.jobs.put(unlock)
 
     def _start_session(self, ident: LocalIdentity) -> None:
         self.identity = ident
@@ -297,6 +317,7 @@ class MessengerApp:
             eligibility_max_sec=self.eligibility_max_sec,
             on_event=self._enqueue_event,
         )
+        self.transport_mode.set(self.storage.get_setting("transport", "Tor"))
         transport = self._make_transport()
         self.scheduler = TrafficScheduler(
             self.storage,
@@ -307,7 +328,7 @@ class MessengerApp:
             poll_interval_sec=self.poll_interval_sec,
             on_event=self._enqueue_event,
         )
-        self.scheduler.start()
+        self.jobs.put(self.scheduler.start)
         self._refresh_contacts()
 
     def _refresh_contacts(self) -> None:
@@ -364,30 +385,32 @@ class MessengerApp:
             messagebox.showwarning("Unverified", "Verify contact fingerprint before messaging.")
             return
         self.ent_message.delete(0, tk.END)
-        threading.Thread(
-            target=lambda: self.msg_mgr.queue_text_message(contact, text),
-            daemon=True,
-        ).start()
+        self.jobs.put(lambda: self.msg_mgr.queue_text_message(contact, text))
 
     def _export_invite(self) -> None:
         if not self.identity:
             return
-        inv = export_invitation(self.identity)
-        win = tk.Toplevel(self.root)
-        win.title("Export Invitation")
-        txt = scrolledtext.ScrolledText(win, width=70, height=18)
-        txt.pack(padx=10, pady=10)
-        txt.insert(tk.END, inv)
+        path = filedialog.asksaveasfilename(
+            title="Export Invitation", defaultextension=".json", parent=self.root
+        )
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(export_invitation(self.identity))
 
     def _import_invite(self) -> None:
-        raw = simpledialog.askstring("Import Invitation", "Paste invitation JSON:")
-        if not raw:
+        path = filedialog.askopenfilename(title="Import Invitation", parent=self.root)
+        if not path:
+            return
+        label = simpledialog.askstring("Contact", "Local name for this contact:", parent=self.root)
+        if not label:
             return
         try:
+            with open(path, encoding="utf-8") as fh:
+                raw = fh.read(16384)
             data = parse_invitation(raw)
             c = ContactInfo(
                 local_id=secrets.token_hex(8),
-                display_name=data["display_name"],
+                display_name=label,
                 fingerprint=data["fingerprint"],
                 enc_pub_pem=data["enc_pub_pem"].encode("utf-8"),
                 sign_pub_pem=data["sign_pub_pem"].encode("utf-8"),
@@ -421,3 +444,20 @@ class MessengerApp:
             self.scheduler.stop()
         self.storage.close()
         self.root.destroy()
+
+
+def main() -> None:
+    import argparse
+
+    p = argparse.ArgumentParser(description="Messenger client (Tor)")
+    p.add_argument("--db", required=True)
+    p.add_argument("--mailbox", required=True, help="address.onion:port")
+    p.add_argument("--socks-port", type=int, default=9050)
+    a = p.parse_args()
+    root = tk.Tk()
+    MessengerApp(root, a.db, tor_socks_port=a.socks_port, default_mailbox_address=a.mailbox)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

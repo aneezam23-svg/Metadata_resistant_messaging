@@ -9,6 +9,7 @@ Implements:
 - Scheduled retries and ACKs consuming normal send slots
 """
 
+import secrets
 import threading
 import time
 from typing import Callable, Optional
@@ -16,12 +17,14 @@ from typing import Callable, Optional
 from client.identity import LocalIdentity
 from client.message_manager import MessageManager
 from client.storage import ClientStorage
-from client.transports.base import TransportBase, TransportError
+from client.transports.base import TransportBase, TransportError, TransportRejected
 from shared.protocol import (
+    ACK_TIMEOUT_SEC,
     DEFAULT_POLL_INTERVAL_SEC,
     DEFAULT_SEND_INTERVAL_SEC,
     FRAME_SIZE,
     MessageType,
+    STORAGE_ID_BYTES,
 )
 
 
@@ -91,77 +94,36 @@ class TrafficScheduler:
         self.transport.close()
 
     def _send_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                self.run_send_slot()
-            except Exception as exc:
-                self._emit("SCHEDULER_ERROR", {"error": str(exc)})
-            interval = self.send_interval_sec if self.shaping_enabled else 0.2
-            self._stop_event.wait(interval)
+        self._run_slots(self.run_send_slot, lambda: self.send_interval_sec, 0.2)
 
     def _poll_loop(self) -> None:
+        self._run_slots(self.run_poll_slot, lambda: self.poll_interval_sec, 0.3)
+
+    def _run_slots(self, slot, interval, unshaped_interval: float) -> None:
+        # Slots are timed from a fixed clock, so network time does not shift the schedule.
+        next_at = time.monotonic()
         while not self._stop_event.is_set():
             try:
-                self.run_poll_slot()
+                slot()
             except Exception as exc:
                 self._emit("SCHEDULER_ERROR", {"error": str(exc)})
-            interval = self.poll_interval_sec if self.shaping_enabled else 0.3
-            self._stop_event.wait(interval)
+            step = interval() if self.shaping_enabled else unshaped_interval
+            # After an overrun, resume from now instead of sending a catch-up burst.
+            next_at = max(next_at + step, time.monotonic())
+            self._stop_event.wait(next_at - time.monotonic())
 
     def run_send_slot(self) -> None:
         """Execute a single send slot: send 1 eligible outbox item or 1 dummy cover frame."""
         now = time.time()
+        self.storage.purge_seen(now)
+        for old in self.storage.list_outbox():  # lifetime bound, sent or not
+            if now > old["expires_at"]:
+                self.storage.remove_outbox(old["local_id"])
+                self._set_state(old, "Expired")
+                self._emit("MESSAGE_EXPIRED", {"msg_id": old["msg_id"]})
         item = self.storage.fetch_eligible_outbox(now)
-
         if item is not None:
-            if now > item["expires_at"]:
-                self.storage.remove_outbox(item["local_id"])
-                if item["msg_type"] == int(MessageType.TEXT):
-                    self.storage.update_message_state(item["msg_id"], "out", "Expired")
-                self._emit("MESSAGE_EXPIRED", {"msg_id": item["msg_id"]})
-                return
-
-            try:
-                accepted = self.transport.submit(
-                    item["mailbox_address"],
-                    item["mailbox_id"],
-                    item["write_capability"],
-                    item["opaque_envelope"],
-                )
-                if accepted:
-                    self.storage.remove_outbox(item["local_id"])
-                    if item["msg_type"] == int(MessageType.TEXT):
-                        self.real_frames_sent += 1
-                        self.storage.update_message_state(item["msg_id"], "out", "Submitted")
-                        self._emit(
-                            "FRAME_SENT",
-                            {
-                                "kind": "TEXT",
-                                "bytes": FRAME_SIZE,
-                                "msg_id": item["msg_id"],
-                                "transport": self.transport.name,
-                            },
-                        )
-                    elif item["msg_type"] == int(MessageType.ACK):
-                        self.ack_frames_sent += 1
-                        self._emit(
-                            "FRAME_SENT",
-                            {
-                                "kind": "ACK",
-                                "bytes": FRAME_SIZE,
-                                "msg_id": item["msg_id"],
-                                "transport": self.transport.name,
-                            },
-                        )
-            except TransportError as exc:
-                retries = self.storage.reschedule_outbox_retry(
-                    item["local_id"], now + self.send_interval_sec
-                )
-                if retries >= item["max_retries"]:
-                    self.storage.remove_outbox(item["local_id"])
-                    if item["msg_type"] == int(MessageType.TEXT):
-                        self.storage.update_message_state(item["msg_id"], "out", "Failed")
-                self._emit("TRANSPORT_ERROR", {"error": str(exc)})
+            self._send_item(item, now)
             return
 
         # No eligible real/ACK message -> send dummy cover envelope if enabled
@@ -192,6 +154,62 @@ class TrafficScheduler:
             except TransportError as exc:
                 self._emit("TRANSPORT_ERROR", {"error": str(exc)})
 
+    def _set_state(self, item: dict, state: str) -> None:
+        if item["msg_type"] == int(MessageType.TEXT):
+            self.storage.update_message_state(item["msg_id"], "out", state)
+
+    def _send_item(self, item: dict, now: float) -> None:
+        is_text = item["msg_type"] == int(MessageType.TEXT)
+        if item["attempted"]:
+            contact = next(c for c in self.storage.list_contacts()
+                           if c.local_id == item["contact_id"])
+            item["opaque_envelope"] = self.message_manager.reseal(item, contact)
+        item["attempted"] = True
+        try:
+            if not self.transport.submit(
+                item["mailbox_address"], item["mailbox_id"],
+                item["write_capability"], item["opaque_envelope"],
+            ):
+                raise TransportRejected("Submission not accepted")
+        except TransportError as exc:
+            refused = isinstance(exc, TransportRejected)
+            full = refused and "quota" in str(exc).lower()
+            delay = self.send_interval_sec
+            if refused and not full:
+                item["refusals"] += 1
+                delay *= 2 ** item["refusals"]
+            item["eligible_at"] = now + delay
+            if item["refusals"] >= item["max_retries"]:
+                self.storage.remove_outbox(item["local_id"])
+                self._set_state(item, "Failed")
+                self._emit("MESSAGE_FAILED", {"msg_id": item["msg_id"]})
+            else:
+                self.storage.update_outbox(item)
+                if not item["accepted"]:
+                    self._set_state(item, "Mailbox full" if full else "Delayed")
+                    self._emit("MESSAGE_FAILED", {"msg_id": item["msg_id"]})
+            self._emit("TRANSPORT_ERROR", {"error": str(exc)})
+            return
+
+        if is_text:
+            self.real_frames_sent += 1
+            self._set_state(item, "Submitted")
+            if item["accepted"]:
+                item["resends"] += 1
+            item["accepted"] = True
+            item["eligible_at"] = (
+                now + ACK_TIMEOUT_SEC * 2 ** item["resends"]
+                if item["resends"] < item["max_retries"] else item["expires_at"] + 1
+            )
+            self.storage.update_outbox(item)
+        else:
+            self.ack_frames_sent += 1
+            self.storage.remove_outbox(item["local_id"])
+        self._emit("FRAME_SENT", {
+            "kind": "TEXT" if is_text else "ACK", "bytes": FRAME_SIZE,
+            "msg_id": item["msg_id"], "transport": self.transport.name,
+        })
+
     def run_poll_slot(self) -> None:
         """Execute a single scheduled poll slot."""
         try:
@@ -201,23 +219,24 @@ class TrafficScheduler:
                 self.identity.read_capability,
             )
             self.polls_completed += 1
-            if res.has_message and res.envelope is not None and res.storage_id is not None:
-                should_delete = self.message_manager.handle_incoming_envelope(res.envelope)
-                if should_delete:
-                    self.transport.delete(
-                        self.identity.mailbox_address,
-                        self.identity.mailbox_id,
-                        self.identity.read_capability,
-                        res.storage_id,
-                    )
-                self._emit(
-                    "POLL_RESULT",
-                    {"status": "ENVELOPE", "bytes": FRAME_SIZE, "transport": self.transport.name},
-                )
-            else:
-                self._emit(
-                    "POLL_RESULT",
-                    {"status": "EMPTY", "bytes": FRAME_SIZE, "transport": self.transport.name},
-                )
+            got = res.has_message and res.envelope is not None and res.storage_id is not None
+            delete_id = secrets.token_hex(STORAGE_ID_BYTES)  # matches nothing
+            if got and self.message_manager.handle_incoming_envelope(res.envelope):
+                delete_id = res.storage_id
+            # Every poll is FETCH then DELETE, so an observer cannot tell empty from full.
+            self.transport.delete(
+                self.identity.mailbox_address,
+                self.identity.mailbox_id,
+                self.identity.read_capability,
+                delete_id,
+            )
+            self._emit(
+                "POLL_RESULT",
+                {
+                    "status": "ENVELOPE" if got else "EMPTY",
+                    "bytes": FRAME_SIZE,
+                    "transport": self.transport.name,
+                },
+            )
         except TransportError as exc:
             self._emit("TRANSPORT_ERROR", {"error": str(exc)})

@@ -15,6 +15,10 @@ class TransportError(Exception):
     """Raised when a transport operation fails or is disconnected (fail-closed)."""
 
 
+class TransportRejected(TransportError):
+    """The mailbox was reached and refused the request."""
+
+
 @dataclass
 class PollResult:
     has_message: bool

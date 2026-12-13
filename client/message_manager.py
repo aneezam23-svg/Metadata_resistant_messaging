@@ -20,6 +20,8 @@ from client.crypto_manager import CanonicalRecord, CryptoManager
 from client.identity import ContactInfo, LocalIdentity
 from client.storage import ClientStorage
 from shared.protocol import (
+    DEFAULT_ELIGIBILITY_MAX_SEC,
+    DEFAULT_ELIGIBILITY_MIN_SEC,
     DEFAULT_EXPIRY_SECONDS,
     MessageType,
     MSG_ID_BYTES,
@@ -40,8 +42,8 @@ class MessageManager:
         self,
         storage: ClientStorage,
         identity: LocalIdentity,
-        eligibility_min_sec: float = 5.0,
-        eligibility_max_sec: float = 30.0,
+        eligibility_min_sec: float = DEFAULT_ELIGIBILITY_MIN_SEC,
+        eligibility_max_sec: float = DEFAULT_ELIGIBILITY_MAX_SEC,
         on_event: Optional[Callable[[str, dict], None]] = None,
     ):
         self.storage = storage
@@ -49,7 +51,6 @@ class MessageManager:
         self.eligibility_min_sec = min(eligibility_min_sec, eligibility_max_sec)
         self.eligibility_max_sec = eligibility_max_sec
         self.on_event = on_event
-        self._seq_counter = 1
 
     def _emit(self, event_type: str, data: dict) -> None:
         if self.on_event:
@@ -57,6 +58,24 @@ class MessageManager:
 
     def _contacts_by_fp(self) -> Dict[str, ContactInfo]:
         return {c.fingerprint: c for c in self.storage.list_contacts()}
+
+    def _next_seq(self) -> int:
+        with self.storage.transaction():  # persisted, so it survives restarts
+            seq = self.storage.get_setting("seq", 0) + 1
+            self.storage.save_setting("seq", seq)
+        return seq
+
+    def reseal(self, item: dict, contact: ContactInfo) -> bytes:
+        """Same logical message ID, fresh envelope encryption (Section 7)."""
+        record = CanonicalRecord(
+            version=PROTOCOL_VERSION, msg_id=item["msg_id"],
+            conv_id=_conversation_id(self.identity.fingerprint, contact.fingerprint),
+            sender_fp=self.identity.fingerprint, recipient_fp=contact.fingerprint,
+            msg_type=MessageType(item["msg_type"]), seq_num=item["seq_num"], text=item["text"],
+        )
+        return CryptoManager.seal_envelope(
+            record, self.identity.get_sign_priv(), contact.get_enc_pub()
+        )
 
     def queue_text_message(self, contact: ContactInfo, text: str) -> str:
         """
@@ -69,7 +88,7 @@ class MessageManager:
 
         msg_id = secrets.token_hex(MSG_ID_BYTES)
         conv_id = _conversation_id(self.identity.fingerprint, contact.fingerprint)
-        self._seq_counter += 1
+        seq = self._next_seq()
 
         record = CanonicalRecord(
             version=PROTOCOL_VERSION,
@@ -78,7 +97,7 @@ class MessageManager:
             sender_fp=self.identity.fingerprint,
             recipient_fp=contact.fingerprint,
             msg_type=MessageType.TEXT,
-            seq_num=self._seq_counter,
+            seq_num=seq,
             text=text,
         )
         envelope = CryptoManager.seal_envelope(
@@ -89,29 +108,37 @@ class MessageManager:
 
         now = time.time()
         delay = random.uniform(self.eligibility_min_sec, self.eligibility_max_sec)
+        eligible_at = max([now + delay] + [
+            i["eligible_at"] for i in self.storage.list_outbox()
+            if i["contact_id"] == contact.local_id and not i["attempted"]
+            and i["msg_type"] == int(MessageType.TEXT)
+        ])
         local_msg_id = secrets.token_hex(16)
         local_outbox_id = secrets.token_hex(16)
 
-        self.storage.save_message(
-            local_id=local_msg_id,
-            contact_id=contact.local_id,
-            direction="out",
-            msg_id=msg_id,
-            text=text,
-            state="Queued",
-        )
-        self.storage.enqueue_outbox(
-            local_id=local_outbox_id,
-            msg_id=msg_id,
-            contact_id=contact.local_id,
-            msg_type=int(MessageType.TEXT),
-            opaque_envelope=envelope,
-            mailbox_address=contact.mailbox_address,
-            mailbox_id=contact.mailbox_id,
-            write_capability=contact.write_capability,
-            eligible_at=now + delay,
-            expires_at=now + DEFAULT_EXPIRY_SECONDS,
-        )
+        with self.storage.transaction():
+            self.storage.save_message(
+                local_id=local_msg_id,
+                contact_id=contact.local_id,
+                direction="out",
+                msg_id=msg_id,
+                text=text,
+                state="Queued",
+            )
+            self.storage.enqueue_outbox(
+                local_id=local_outbox_id,
+                msg_id=msg_id,
+                contact_id=contact.local_id,
+                msg_type=int(MessageType.TEXT),
+                opaque_envelope=envelope,
+                mailbox_address=contact.mailbox_address,
+                mailbox_id=contact.mailbox_id,
+                write_capability=contact.write_capability,
+                eligible_at=eligible_at,
+                seq_num=seq,
+                text=text,
+                expires_at=now + DEFAULT_EXPIRY_SECONDS,
+            )
         self._emit(
             "MESSAGE_QUEUED",
             {
@@ -146,7 +173,6 @@ class MessageManager:
         """Schedule an encrypted delivery ACK through normal send slots."""
         ack_msg_id = secrets.token_hex(MSG_ID_BYTES)
         conv_id = _conversation_id(self.identity.fingerprint, contact.fingerprint)
-        self._seq_counter += 1
         record = CanonicalRecord(
             version=PROTOCOL_VERSION,
             msg_id=ack_msg_id,
@@ -154,7 +180,7 @@ class MessageManager:
             sender_fp=self.identity.fingerprint,
             recipient_fp=contact.fingerprint,
             msg_type=MessageType.ACK,
-            seq_num=self._seq_counter,
+            seq_num=self._next_seq(),
             text=original_msg_id,
         )
         envelope = CryptoManager.seal_envelope(
@@ -176,6 +202,8 @@ class MessageManager:
             eligible_at=now + ack_delay,
             expires_at=now + DEFAULT_EXPIRY_SECONDS,
             max_retries=3,
+            seq_num=record.seq_num,
+            text=original_msg_id,
         )
 
     def handle_incoming_envelope(self, envelope: bytes) -> bool:
@@ -199,7 +227,7 @@ class MessageManager:
                 trusted_sender_lookup=_lookup_sender,
             )
         except Exception as exc:
-            self._emit("ENVELOPE_REJECTED", {"reason": str(exc)})
+            self._emit("ENVELOPE_REJECTED", {"reason": type(exc).__name__})
             # Reject safely; delete malformed/untrusted item so it doesn't wedge the queue
             return True
 
@@ -211,7 +239,15 @@ class MessageManager:
 
         if record.msg_type == MessageType.ACK:
             original_msg_id = record.text
-            self.storage.update_message_state(original_msg_id, "out", "Delivered")
+            if record.conv_id != _conversation_id(self.identity.fingerprint, sender_fp):
+                self._emit("ENVELOPE_REJECTED", {"reason": "ACK conversation mismatch"})
+                return True
+            for item in self.storage.list_outbox():
+                if item["msg_id"] == original_msg_id and item["contact_id"] == contact.local_id:
+                    self.storage.remove_outbox(item["local_id"])
+            self.storage.update_message_state(
+                original_msg_id, "out", "Delivered", contact_id=contact.local_id
+            )
             self._emit(
                 "ACK_RECEIVED",
                 {"msg_id": original_msg_id, "contact_id": contact.local_id},

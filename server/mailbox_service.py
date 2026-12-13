@@ -260,6 +260,19 @@ class _MailboxTCPHandler(socketserver.BaseRequestHandler):
 class MailboxTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    _slots = threading.BoundedSemaphore(64)  # bound concurrent connections
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def __init__(
         self,
@@ -285,3 +298,8 @@ def start_mailbox_server(
     thread = threading.Thread(target=server.serve_forever, daemon=True, name="MailboxServer")
     thread.start()
     return server, thread
+
+
+if __name__ == "__main__":
+    # Loopback only: expose it solely through a Tor onion-service mapping.
+    MailboxTCPServer("127.0.0.1", 9001, MailboxBackend("data/mailbox.db")).serve_forever()

@@ -20,7 +20,7 @@ import json
 import os
 import sqlite3
 import threading
-import time
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 from Crypto.Cipher import AES
@@ -43,6 +43,7 @@ class ClientStorage:
         self.db_path = db_path
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self._lock = threading.RLock()
+        self._depth = 0
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._storage_key: Optional[bytes] = None
@@ -71,37 +72,14 @@ class ClientStorage:
                     secret_tag BLOB NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS contacts (
-                    local_id TEXT PRIMARY KEY,
-                    fingerprint TEXT UNIQUE NOT NULL,
-                    encrypted_blob BLOB NOT NULL,
-                    nonce BLOB NOT NULL,
-                    tag BLOB NOT NULL,
-                    verified INTEGER NOT NULL DEFAULT 0
-                );
+                    local_id TEXT PRIMARY KEY, fp_digest TEXT UNIQUE NOT NULL,
+                    blob BLOB NOT NULL, nonce BLOB NOT NULL, tag BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS messages (
                     local_id TEXT PRIMARY KEY,
-                    contact_id TEXT NOT NULL,
-                    direction TEXT NOT NULL,
-                    msg_id TEXT NOT NULL,
-                    encrypted_blob BLOB NOT NULL,
-                    nonce BLOB NOT NULL,
-                    tag BLOB NOT NULL,
-                    state TEXT NOT NULL
-                );
+                    blob BLOB NOT NULL, nonce BLOB NOT NULL, tag BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS outbox (
-                    local_id TEXT PRIMARY KEY,
-                    msg_id TEXT NOT NULL,
-                    contact_id TEXT NOT NULL,
-                    msg_type INTEGER NOT NULL,
-                    opaque_envelope BLOB NOT NULL,
-                    encrypted_meta BLOB NOT NULL,
-                    nonce BLOB NOT NULL,
-                    tag BLOB NOT NULL,
-                    eligible_at REAL NOT NULL,
-                    retry_count INTEGER NOT NULL DEFAULT 0,
-                    max_retries INTEGER NOT NULL DEFAULT 5,
-                    expires_at REAL NOT NULL
-                );
+                    local_id TEXT PRIMARY KEY, opaque_envelope BLOB NOT NULL,
+                    blob BLOB NOT NULL, nonce BLOB NOT NULL, tag BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS seen_messages (
                     keyed_digest TEXT PRIMARY KEY,
                     expires_at REAL NOT NULL
@@ -114,7 +92,6 @@ class ClientStorage:
                 );
                 """
             )
-            # Wait: messages had two PRIMARY KEYs above if not careful. Let's fix schema cleanly!
 
     def close(self) -> None:
         with self._lock:
@@ -241,203 +218,127 @@ class ClientStorage:
             write_capability=sec["write_capability"],
         )
 
-    def save_contact(self, contact: ContactInfo) -> None:
-        payload = json.dumps(
-            {
-                "display_name": contact.display_name,
-                "enc_pub_pem": contact.enc_pub_pem.decode("utf-8"),
-                "sign_pub_pem": contact.sign_pub_pem.decode("utf-8"),
-                "mailbox_address": contact.mailbox_address,
-                "mailbox_id": contact.mailbox_id,
-                "write_capability": contact.write_capability,
-            }
-        ).encode("utf-8")
-        ct, nonce, tag = self._encrypt_field("contact", contact.local_id, payload)
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO contacts (local_id, fingerprint, encrypted_blob, nonce, tag, verified)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(fingerprint) DO UPDATE SET
-                    encrypted_blob=excluded.encrypted_blob,
-                    nonce=excluded.nonce,
-                    tag=excluded.tag,
-                    verified=excluded.verified
-                """,
-                (contact.local_id, contact.fingerprint, ct, nonce, tag, int(contact.verified)),
-            )
-
-    def set_contact_verified(self, fingerprint: str, verified: bool = True) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE contacts SET verified = ? WHERE fingerprint = ?",
-                (int(verified), fingerprint),
-            )
-
-    def list_contacts(self) -> List[ContactInfo]:
+    @contextmanager
+    def transaction(self):
+        """Serialized write transaction; nested uses commit once, at the outermost level."""
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM contacts").fetchall()
-        result: List[ContactInfo] = []
-        for row in rows:
-            raw = self._decrypt_field(
-                "contact", row["local_id"], row["encrypted_blob"], row["nonce"], row["tag"]
-            )
-            d = json.loads(raw.decode("utf-8"))
-            result.append(
-                ContactInfo(
-                    local_id=row["local_id"],
-                    display_name=d["display_name"],
-                    fingerprint=row["fingerprint"],
-                    enc_pub_pem=d["enc_pub_pem"].encode("utf-8"),
-                    sign_pub_pem=d["sign_pub_pem"].encode("utf-8"),
-                    mailbox_address=d["mailbox_address"],
-                    mailbox_id=d["mailbox_id"],
-                    write_capability=d["write_capability"],
-                    verified=bool(row["verified"]),
-                )
-            )
-        return result
+            self._depth += 1
+            try:
+                yield
+                if self._depth == 1:
+                    self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+            finally:
+                self._depth -= 1
 
-    def save_message(
-        self,
-        local_id: str,
-        contact_id: str,
-        direction: str,
-        msg_id: str,
-        text: str,
-        state: str,
-    ) -> None:
-        payload = json.dumps({"text": text, "ts": time.time()}).encode("utf-8")
-        ct, nonce, tag = self._encrypt_field("message", local_id, payload)
-        with self._lock, self._conn:
+    def _put(self, table: str, local_id: str, data: dict, **plain) -> None:
+        ct, nonce, tag = self._encrypt_field(table, local_id, json.dumps(data).encode("utf-8"))
+        cols = {"local_id": local_id, **plain, "blob": ct, "nonce": nonce, "tag": tag}
+        # Table and column names are fixed literals from this module; values are bound.
+        updates = ",".join(f"{c}=excluded.{c}" for c in cols if c != "local_id")
+        with self.transaction():
             self._conn.execute(
-                """
-                INSERT INTO messages (local_id, contact_id, direction, msg_id, encrypted_blob, nonce, tag, state)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (local_id, contact_id, direction, msg_id, ct, nonce, tag, state),
+                f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))}) "
+                f"ON CONFLICT(local_id) DO UPDATE SET {updates}",
+                tuple(cols.values()),
             )
 
-    def update_message_state(self, msg_id: str, direction: str, state: str) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE messages SET state = ? WHERE msg_id = ? AND direction = ?",
-                (state, msg_id, direction),
-            )
-
-    def list_messages(self, contact_id: str) -> List[Dict[str, Any]]:
+    def _all(self, table: str) -> list:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM messages WHERE contact_id = ? ORDER BY rowid ASC",
-                (contact_id,),
-            ).fetchall()
+            rows = self._conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
         out = []
-        for row in rows:
-            raw = self._decrypt_field(
-                "message", row["local_id"], row["encrypted_blob"], row["nonce"], row["tag"]
-            )
-            d = json.loads(raw.decode("utf-8"))
-            out.append(
-                {
-                    "local_id": row["local_id"],
-                    "contact_id": row["contact_id"],
-                    "direction": row["direction"],
-                    "msg_id": row["msg_id"],
-                    "text": d["text"],
-                    "state": row["state"],
-                }
-            )
+        for r in rows:
+            raw = self._decrypt_field(table, r["local_id"], r["blob"], r["nonce"], r["tag"])
+            out.append((r, json.loads(raw.decode("utf-8"))))
         return out
 
-    def enqueue_outbox(
-        self,
-        local_id: str,
-        msg_id: str,
-        contact_id: str,
-        msg_type: int,
-        opaque_envelope: bytes,
-        mailbox_address: str,
-        mailbox_id: str,
-        write_capability: str,
-        eligible_at: float,
-        expires_at: float,
-        max_retries: int = 5,
-    ) -> None:
-        meta = json.dumps(
-            {
-                "mailbox_address": mailbox_address,
-                "mailbox_id": mailbox_id,
-                "write_capability": write_capability,
-            }
-        ).encode("utf-8")
-        ct, nonce, tag = self._encrypt_field("outbox", local_id, meta)
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO outbox (
-                    local_id, msg_id, contact_id, msg_type, opaque_envelope,
-                    encrypted_meta, nonce, tag, eligible_at, retry_count, max_retries, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-                """,
-                (
-                    local_id,
-                    msg_id,
-                    contact_id,
-                    msg_type,
-                    opaque_envelope,
-                    ct,
-                    nonce,
-                    tag,
-                    eligible_at,
-                    max_retries,
-                    expires_at,
-                ),
-            )
+    def save_contact(self, contact: ContactInfo) -> None:
+        digest = self._seen_digest("contact", contact.fingerprint)
+        data = dict(vars(contact))
+        del data["local_id"]
+        data["enc_pub_pem"] = contact.enc_pub_pem.decode("utf-8")
+        data["sign_pub_pem"] = contact.sign_pub_pem.decode("utf-8")
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT local_id FROM contacts WHERE fp_digest = ?", (digest,)
+            ).fetchone()
+            if row is not None:  # keep the ID that messages refer to
+                contact.local_id = row["local_id"]
+            self._put("contacts", contact.local_id, data, fp_digest=digest)
+
+    def set_contact_verified(self, fingerprint: str, verified: bool = True) -> None:
+        for c in self.list_contacts():
+            if c.fingerprint == fingerprint:
+                c.verified = verified
+                self.save_contact(c)
+
+    def list_contacts(self) -> List[ContactInfo]:
+        result = []
+        for row, d in self._all("contacts"):
+            d["enc_pub_pem"] = d["enc_pub_pem"].encode("utf-8")
+            d["sign_pub_pem"] = d["sign_pub_pem"].encode("utf-8")
+            result.append(ContactInfo(local_id=row["local_id"], **d))
+        return result
+
+    def save_message(self, local_id, contact_id, direction, msg_id, text, state) -> None:
+        self._put("messages", local_id, {
+            "contact_id": contact_id, "direction": direction, "msg_id": msg_id,
+            "text": text, "state": state,
+        })
+
+    def update_message_state(self, msg_id, direction, state, contact_id=None) -> None:
+        with self.transaction():
+            for row, d in self._all("messages"):
+                if d["msg_id"] != msg_id or d["direction"] != direction:
+                    continue
+                if contact_id not in (None, d["contact_id"]) or d["state"] == "Delivered":
+                    continue
+                d["state"] = state
+                self._put("messages", row["local_id"], d)
+
+    def list_messages(self, contact_id: str) -> List[Dict[str, Any]]:
+        return [{"local_id": r["local_id"], **d} for r, d in self._all("messages")
+                if d["contact_id"] == contact_id]
+
+    def enqueue_outbox(self, local_id, msg_id, contact_id, msg_type, opaque_envelope,
+                       mailbox_address, mailbox_id, write_capability, eligible_at,
+                       expires_at, max_retries=5, seq_num=0, text="") -> None:
+        self._put("outbox", local_id, {
+            "msg_id": msg_id, "contact_id": contact_id, "msg_type": msg_type,
+            "mailbox_address": mailbox_address, "mailbox_id": mailbox_id,
+            "write_capability": write_capability, "eligible_at": eligible_at,
+            "expires_at": expires_at, "max_retries": max_retries, "seq_num": seq_num,
+            "text": text, "attempted": False, "accepted": False, "resends": 0, "refusals": 0,
+        }, opaque_envelope=opaque_envelope)
+
+    def list_outbox(self) -> List[Dict[str, Any]]:
+        return [{"local_id": r["local_id"], "opaque_envelope": bytes(r["opaque_envelope"]), **d}
+                for r, d in self._all("outbox")]
+
+    def update_outbox(self, item: Dict[str, Any]) -> None:
+        data = {k: v for k, v in item.items() if k not in ("local_id", "opaque_envelope")}
+        with self.transaction():
+            # An ACK may have removed the item while it was being sent.
+            if self._conn.execute(
+                "SELECT 1 FROM outbox WHERE local_id = ?", (item["local_id"],)
+            ).fetchone():
+                self._put("outbox", item["local_id"], data,
+                          opaque_envelope=item["opaque_envelope"])
 
     def fetch_eligible_outbox(self, now: float) -> Optional[Dict[str, Any]]:
-        """Randomly select one eligible message from the outbound pool."""
-        import random
-
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM outbox WHERE eligible_at <= ?",
-                (now,),
-            ).fetchall()
-        if not rows:
-            return None
-        row = random.choice(rows)
-        meta_raw = self._decrypt_field(
-            "outbox", row["local_id"], row["encrypted_meta"], row["nonce"], row["tag"]
-        )
-        meta = json.loads(meta_raw.decode("utf-8"))
-        return {
-            "local_id": row["local_id"],
-            "msg_id": row["msg_id"],
-            "contact_id": row["contact_id"],
-            "msg_type": row["msg_type"],
-            "opaque_envelope": bytes(row["opaque_envelope"]),
-            "mailbox_address": meta["mailbox_address"],
-            "mailbox_id": meta["mailbox_id"],
-            "write_capability": meta["write_capability"],
-            "retry_count": row["retry_count"],
-            "max_retries": row["max_retries"],
-            "expires_at": row["expires_at"],
-        }
+        """The item that has been eligible longest, if any."""
+        ready = [i for i in self.list_outbox() if i["eligible_at"] <= now]
+        return min(ready, key=lambda i: i["eligible_at"], default=None)
 
     def remove_outbox(self, local_id: str) -> None:
-        with self._lock, self._conn:
+        with self.transaction():
             self._conn.execute("DELETE FROM outbox WHERE local_id = ?", (local_id,))
 
-    def reschedule_outbox_retry(self, local_id: str, next_eligible_at: float) -> int:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE outbox SET retry_count = retry_count + 1, eligible_at = ? WHERE local_id = ?",
-                (next_eligible_at, local_id),
-            )
-            row = self._conn.execute(
-                "SELECT retry_count FROM outbox WHERE local_id = ?", (local_id,)
-            ).fetchone()
-            return row["retry_count"] if row else 0
+    def purge_seen(self, now: float) -> None:
+        with self.transaction():
+            self._conn.execute("DELETE FROM seen_messages WHERE expires_at < ?", (now,))
 
     def _seen_digest(self, sender_fp: str, msg_id: str) -> str:
         if self._seen_hmac_key is None:
@@ -471,25 +372,16 @@ class ClientStorage:
         Returns True if newly inserted, False if duplicate.
         """
         digest = self._seen_digest(sender_fp, msg_id)
-        payload = json.dumps({"text": text, "ts": time.time()}).encode("utf-8")
-        ct, nonce, tag = self._encrypt_field("message", local_id, payload)
-        with self._lock, self._conn:
-            existing = self._conn.execute(
+        with self.transaction():
+            if self._conn.execute(
                 "SELECT 1 FROM seen_messages WHERE keyed_digest = ?", (digest,)
-            ).fetchone()
-            if existing is not None:
+            ).fetchone():
                 return False
             self._conn.execute(
                 "INSERT INTO seen_messages (keyed_digest, expires_at) VALUES (?, ?)",
                 (digest, seen_expires_at),
             )
-            self._conn.execute(
-                """
-                INSERT INTO messages (local_id, contact_id, direction, msg_id, encrypted_blob, nonce, tag, state)
-                VALUES (?, ?, 'in', ?, ?, ?, ?, 'Delivered')
-                """,
-                (local_id, contact_id, msg_id, ct, nonce, tag),
-            )
+            self.save_message(local_id, contact_id, "in", msg_id, text, "Delivered")
             return True
 
     def save_setting(self, key: str, value: Any) -> None:

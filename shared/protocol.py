@@ -60,6 +60,8 @@ DEFAULT_SEND_INTERVAL_SEC = 5.0
 DEFAULT_ELIGIBILITY_MIN_SEC = 0.0
 DEFAULT_ELIGIBILITY_MAX_SEC = 10.0
 DEFAULT_POLL_INTERVAL_SEC = 5.0
+# Wait for an ACK before resending; doubles each time (5, 10, 20, 40, 80 min)
+ACK_TIMEOUT_SEC = 300.0
 
 
 class OpCode(IntEnum):

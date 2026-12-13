@@ -45,7 +45,7 @@ def validate_hex_token(token: str, expected_bytes: int, name: str = "token") -> 
     if not isinstance(token, str):
         raise ValueError(f"{name} must be a string")
     expected_len = expected_bytes * 2
-    if len(token) != expected_len or not HEX_RE.match(token):
+    if len(token) != expected_len or not HEX_RE.fullmatch(token):
         raise ValueError(f"{name} must be a {expected_len}-char hex string")
     return token.lower()
 
@@ -88,7 +88,7 @@ def validate_onion_or_local_host(host: str, allow_local_demo: bool = False) -> b
     Validate that a Tor target is a v3 .onion address.
     Only allows 127.0.0.1/localhost if explicitly configured for local demo mode.
     """
-    if ONION_V3_RE.match(host.lower()):
+    if ONION_V3_RE.fullmatch(host.lower()):
         return True
     if allow_local_demo and host in ("127.0.0.1", "localhost"):
         return True

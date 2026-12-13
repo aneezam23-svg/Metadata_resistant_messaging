@@ -18,7 +18,6 @@ import os
 import secrets
 import shutil
 import time
-import tkinter as tk
 
 from client.identity import ContactInfo, create_identity_keys
 from client.message_manager import MessageManager
@@ -26,7 +25,6 @@ from client.storage import ClientStorage
 from client.traffic_scheduler import TrafficScheduler
 from client.transports.katzenpost_transport import KatzenpostTransport
 from client.transports.tor_transport import TorTransport, start_local_socks5_proxy
-from client.ui import MessengerApp
 from server.katzenpost_service_adapter import start_katzenpost_adapter
 from server.mailbox_service import start_mailbox_server
 
@@ -122,12 +120,12 @@ def run_cli_realtime_demo() -> None:
     bob_id = b_store.unlock_identity("demo")
     bob_contact = a_store.list_contacts()[0]
 
-    # Random 5-30 sec wait before entering the eligible outbound pool
+    # Random 0-10 sec wait before entering the eligible outbound pool
     a_mgr = MessageManager(
         a_store,
         alice_id,
-        eligibility_min_sec=5.0,
-        eligibility_max_sec=30.0,
+        eligibility_min_sec=0.0,
+        eligibility_max_sec=10.0,
     )
     b_mgr = MessageManager(b_store, bob_id, eligibility_min_sec=0.0, eligibility_max_sec=0.5)
 
@@ -137,7 +135,7 @@ def run_cli_realtime_demo() -> None:
         if ev_type == "FRAME_SENT":
             slot_counter["n"] += 1
             kind = "Real" if data["kind"] == "TEXT" else "Dummy"
-            extra = f"  [Randomly selected msg={data['msg_id'][:8]}.. from pool]" if kind == "Real" else ""
+            extra = f"  [msg={data['msg_id'][:8]}..]" if kind == "Real" else ""
             print(f"Slot {slot_counter['n']} = {kind} ({data['bytes']} B){extra}", flush=True)
             if kind == "Real":
                 hop_trace_active["flag"] = False
@@ -174,11 +172,11 @@ def run_cli_realtime_demo() -> None:
     print("\n--- Pipeline Flow ---", flush=True)
     print("Queued", flush=True)
     print("↓", flush=True)
-    print("Random 5-30 sec wait", flush=True)
+    print("Random 0-10 sec wait", flush=True)
     print("↓", flush=True)
     print("Put into outbound pool", flush=True)
     print("↓", flush=True)
-    print("Randomly select one queued message among many", flush=True)
+    print("Take the message that has been eligible longest", flush=True)
     print("↓", flush=True)
     print("Send in a scheduled slot (mixed with Dummy cover traffic)\n", flush=True)
 
@@ -202,7 +200,7 @@ def run_cli_realtime_demo() -> None:
     b_sched.start()
 
     # Run until all 3 messages are Delivered
-    deadline = time.time() + 45.0
+    deadline = time.time() + 90.0
     delivered = False
     while time.time() < deadline:
         msgs = a_store.list_messages(bob_contact.local_id)
@@ -230,6 +228,14 @@ def run_cli_realtime_demo() -> None:
 
 
 def run_gui_demo() -> None:
+    # Imported here so the terminal demo works on machines without Tkinter.
+    try:
+        import tkinter as tk
+
+        from client.ui import MessengerApp
+    except ImportError as exc:
+        raise SystemExit(f"--gui needs Tkinter (e.g. apt install python3-tk): {exc}")
+
     demo_dir = os.path.join(os.path.dirname(__file__), ".demo_runtime")
     shutil.rmtree(demo_dir, ignore_errors=True)
     os.makedirs(demo_dir, exist_ok=True)
@@ -254,9 +260,10 @@ def run_gui_demo() -> None:
         tor_socks_port=socks_port,
         katzenpost_port=kp_port,
         default_mailbox_address=mailbox_addr,
-        send_interval_sec=2.5,
-        poll_interval_sec=2.5,
-        eligibility_max_sec=2.0,
+        send_interval_sec=5.0,
+        poll_interval_sec=5.0,
+        eligibility_min_sec=0.0,
+        eligibility_max_sec=10.0,
         auto_passphrase="demo",
     )
 
@@ -268,9 +275,10 @@ def run_gui_demo() -> None:
         tor_socks_port=socks_port,
         katzenpost_port=kp_port,
         default_mailbox_address=mailbox_addr,
-        send_interval_sec=2.5,
-        poll_interval_sec=2.5,
-        eligibility_max_sec=2.0,
+        send_interval_sec=5.0,
+        poll_interval_sec=5.0,
+        eligibility_min_sec=0.0,
+        eligibility_max_sec=10.0,
         auto_passphrase="demo",
     )
 

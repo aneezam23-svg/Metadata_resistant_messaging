@@ -92,7 +92,6 @@ def export_invitation(identity: LocalIdentity) -> str:
     """Export a JSON invitation bundle for out-of-band sharing."""
     payload: Dict[str, Any] = {
         "protocol_version": PROTOCOL_VERSION,
-        "display_name": identity.display_name,
         "fingerprint": identity.fingerprint,
         "enc_pub_pem": identity.enc_pub_pem.decode("utf-8"),
         "sign_pub_pem": identity.sign_pub_pem.decode("utf-8"),

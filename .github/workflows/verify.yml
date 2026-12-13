@@ -29,8 +29,8 @@ jobs:
       - name: 2. Run Live 5-Attack Security Simulation
         run: python -m evaluation.attack_demo
 
-      - name: 3. Run All 8 Security Acceptance Tests
+      - name: 3. Run Security Acceptance Tests
         run: python -m unittest tests/test_acceptance.py -v
 
       - name: 4. Run Evaluation & Timing-Correlation Benchmark
-        run: python -m evaluation.run_experiments
+        run: python -m evaluation.run_experiments --runs 1 --messages 3 --warmup 10

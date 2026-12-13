@@ -268,6 +268,95 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertEqual(msgs[0]["text"], "via katzenpost")
 
+    def _scheduler(self, store, ident, port=None):
+        mgr = MessageManager(store, ident, eligibility_min_sec=0.0, eligibility_max_sec=0.0)
+        transport = TorTransport("127.0.0.1", port or self.socks_port)
+        return mgr, TrafficScheduler(store, ident, mgr, transport, send_interval_sec=0.0)
+
+    def test_outage_keeps_message_queued(self) -> None:
+        mgr, sched = self._scheduler(self.a_store, self.alice_id, port=59999)
+        mgr.queue_text_message(self.bob_contact, "wait for Tor")
+        for _ in range(8):
+            sched.run_send_slot()
+        msg = self.a_store.list_messages(self.bob_contact.local_id)[0]
+        self.assertEqual(msg["state"], "Delayed")
+        self.assertEqual(len(self.a_store.list_outbox()), 1)
+
+    def test_refused_message_fails_after_bounded_retries(self) -> None:
+        self.bob_contact.write_capability = "0" * 64
+        mgr, sched = self._scheduler(self.a_store, self.alice_id)
+        mgr.queue_text_message(self.bob_contact, "refused")
+        for _ in range(5):
+            sched.run_send_slot()
+        msg = self.a_store.list_messages(self.bob_contact.local_id)[0]
+        self.assertEqual(msg["state"], "Failed")
+
+    def test_empty_and_full_polls_look_alike(self) -> None:
+        mgr, sched = self._scheduler(self.b_store, self.bob_id)
+        calls = []
+        original = sched.transport._roundtrip
+
+        def spy(address, frame):
+            calls.append(frame[5])  # opcode byte
+            return original(address, frame)
+
+        sched.transport._roundtrip = spy
+        sched.run_poll_slot()
+        empty, calls[:] = list(calls), []
+        a_mgr, a_sched = self._scheduler(self.a_store, self.alice_id)
+        a_mgr.queue_text_message(self.bob_contact, "hello")
+        a_sched.run_send_slot()
+        sched.run_poll_slot()
+        self.assertEqual(empty, calls)
+
+    def test_reimported_contact_keeps_id(self) -> None:
+        original_id = self.bob_contact.local_id
+        again = ContactInfo(**{**vars(self.bob_contact), "local_id": secrets.token_hex(8)})
+        self.a_store.save_contact(again)
+        self.assertEqual([c.local_id for c in self.a_store.list_contacts()], [original_id])
+
+    def test_resend_until_ack_uses_fresh_envelope(self) -> None:
+        a_mgr, a_sched = self._scheduler(self.a_store, self.alice_id)
+        _, b_sched = self._scheduler(self.b_store, self.bob_id)
+        a_mgr.queue_text_message(self.bob_contact, "ack me")
+        a_sched.run_send_slot()
+        item = self.a_store.list_outbox()[0]
+        first = item["opaque_envelope"]
+        item["eligible_at"] = 0  # ACK timeout elapsed
+        self.a_store.update_outbox(item)
+        a_sched.run_send_slot()
+        self.assertNotEqual(first, self.a_store.list_outbox()[0]["opaque_envelope"])
+        b_sched.run_poll_slot()
+        b_sched.run_poll_slot()
+        self.assertEqual(len(self.b_store.list_messages(self.alice_contact.local_id)), 1)
+        b_sched.run_send_slot()  # ACK
+        a_sched.run_poll_slot()
+        self.assertEqual(self.a_store.list_outbox(), [])
+        self.assertEqual(self.a_store.list_messages(self.bob_contact.local_id)[0]["state"], "Delivered")
+
+    def test_full_mailbox_and_expiry_are_surfaced(self) -> None:
+        mgr, sched = self._scheduler(self.a_store, self.alice_id)
+        for _ in range(100):
+            sched.transport.submit(self.bob_contact.mailbox_address, self.bob_contact.mailbox_id,
+                                   self.bob_contact.write_capability, bytes(2700))
+        mgr.queue_text_message(self.bob_contact, "no room")
+        state = lambda: self.a_store.list_messages(self.bob_contact.local_id)[0]["state"]
+        sched.run_send_slot()
+        self.assertEqual(state(), "Mailbox full")
+        item = self.a_store.list_outbox()[0]
+        item["expires_at"] = 0
+        self.a_store.update_outbox(item)
+        sched.run_send_slot()
+        self.assertEqual(state(), "Expired")
+
+    def test_client_database_hides_mappings_and_states(self) -> None:
+        columns = {
+            table: {r[1] for r in self.a_store._conn.execute(f"PRAGMA table_info({table})")}
+            for table in ("contacts", "messages", "outbox")
+        }
+        for names in columns.values():
+            self.assertFalse(names & {"contact_id", "state", "verified", "fingerprint", "msg_id"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

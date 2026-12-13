@@ -10,7 +10,12 @@ import socket
 import threading
 from typing import Tuple
 
-from client.transports.base import PollResult, TransportBase, TransportError
+from client.transports.base import (
+    PollResult,
+    TransportBase,
+    TransportError,
+    TransportRejected,
+)
 from shared.protocol import FRAME_SIZE, OpCode, pack_wire_frame, unpack_wire_frame
 
 
@@ -29,7 +34,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 class KatzenpostTransport(TransportBase):
     """Katzenpost mix-network transport adapter."""
 
-    name = "Katzenpost (Mixnet)"
+    name = "Katzenpost (local simulation)"
 
     def __init__(
         self,
@@ -85,7 +90,7 @@ class KatzenpostTransport(TransportBase):
         frame = pack_wire_frame(OpCode.CREATE_MAILBOX, {})
         op, body = self._roundtrip(frame)
         if op != OpCode.RESPONSE_OK:
-            raise TransportError(body.get("error", "CREATE_MAILBOX failed"))
+            raise TransportRejected(body.get("error", "CREATE_MAILBOX failed"))
         return body["mailbox_id"], body["read_capability"], body["write_capability"]
 
     def submit(
@@ -106,7 +111,7 @@ class KatzenpostTransport(TransportBase):
         )
         op, body = self._roundtrip(frame)
         if op != OpCode.RESPONSE_OK:
-            raise TransportError(body.get("error", "PUT rejected"))
+            raise TransportRejected(body.get("error", "PUT rejected"))
         return body.get("status") == "accepted"
 
     def poll(
@@ -129,7 +134,7 @@ class KatzenpostTransport(TransportBase):
                 storage_id=body["storage_id"],
                 envelope=env,
             )
-        raise TransportError(body.get("error", "FETCH failed"))
+        raise TransportRejected(body.get("error", "FETCH failed"))
 
     def delete(
         self,
@@ -148,7 +153,7 @@ class KatzenpostTransport(TransportBase):
         )
         op, body = self._roundtrip(frame)
         if op != OpCode.RESPONSE_OK:
-            raise TransportError(body.get("error", "DELETE failed"))
+            raise TransportRejected(body.get("error", "DELETE failed"))
         return int(body.get("deleted", 0)) >= 0
 
     def close(self) -> None:
